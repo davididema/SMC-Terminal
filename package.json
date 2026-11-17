@@ -9,19 +9,29 @@
     "lint": "next lint",
     "test": "npx tsx test/market-structure.test.ts && npx tsx test/structure-breaks.test.ts",
     "test:all": "npx tsx --test \"test/*.test.ts\"",
+    "test:persistence": "npx tsx --test \"test/persistence-*.test.ts\"",
     "test:real": "npx tsx test/verify-real-deriv-data.ts",
     "compare:brokers": "npx tsx test/compare-broker-candles.ts",
-    "monitor:live": "npx tsx test/monitoring-live-diagnostic.ts"
+    "monitor:live": "npx tsx test/monitoring-live-diagnostic.ts",
+    "worker": "npx tsx worker/main.ts",
+    "worker:build": "tsc --project tsconfig.worker.json",
+    "worker:start": "node dist-worker/worker/main.js"
   },
   "dependencies": {
+    "@supabase/ssr": "^0.12.7",
+    "@supabase/supabase-js": "^2.119.0",
     "next": "^15.1.0",
+    "pg": "^8.23.1",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react-dom": "^19.0.0",
+    "web-push": "^4.0.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
+    "@types/pg": "^8.23.1",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
+    "@types/web-push": "^3.6.4",
     "@types/ws": "^8.5.10",
     "tsx": "^4.19.2",
     "typescript": "^5.7.0",

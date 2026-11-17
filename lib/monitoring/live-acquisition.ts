@@ -315,6 +315,27 @@ export class LiveAcquisitionAdapter {
   }
 
   /**
+   * Restore the last close epoch that was already evaluated before a worker
+   * restart. This does not fabricate candle state or mark the pair as seeded; it
+   * only prevents the same or an older close from being evaluated twice.
+   */
+  public restoreLastEvaluatedEpoch(
+    symbolId: string,
+    timeframe: Timeframe,
+    epoch: number
+  ): boolean {
+    const key = signalPairKey(symbolId, timeframe);
+    if (!this.states.has(key)) return false;
+    if (typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch <= 0) {
+      return false;
+    }
+    const previous = this.lastEvaluatedEpoch.get(key);
+    if (previous !== undefined && epoch <= previous) return false;
+    this.lastEvaluatedEpoch.set(key, epoch);
+    return true;
+  }
+
+  /**
    * Register listeners, connect, subscribe to the monitored symbols, and request
    * their history. Safe to call once; repeated calls are ignored.
    */
