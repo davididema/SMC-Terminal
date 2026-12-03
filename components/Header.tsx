@@ -1,9 +1,12 @@
 'use client';
 
 import React from 'react';
+import Link from 'next/link';
+
 import { ConnectionStatus } from '@/lib/deriv/websocket';
 import { DerivSymbolConfig } from '@/lib/deriv/symbols';
 import { FeedState, feedStateLabel } from '@/lib/deriv/feed';
+import { SignOutButton } from '@/components/SignOutButton';
 
 interface HeaderProps {
   status: ConnectionStatus;
@@ -104,6 +107,16 @@ export function Header({
         >
           WS: {status}
         </div>
+
+        <Link
+          href="/monitoring"
+          className="header-btn header-link-btn"
+          title="Monitoring configuration"
+        >
+          MONITORING
+        </Link>
+
+        <SignOutButton />
 
         <button
           className="header-btn header-reconnect-btn"
