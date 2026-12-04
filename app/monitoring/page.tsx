@@ -9,6 +9,7 @@ import { SignOutButton } from '@/components/SignOutButton';
 import { TIMEFRAMES } from '@/lib/deriv/candles';
 import { SUPPORTED_SYMBOLS, getSymbolConfig } from '@/lib/deriv/symbols';
 import { getPersistenceStore, hasPersistenceConfiguration } from '@/lib/persistence/server';
+import { logMonitoringDiagnostic } from '@/lib/monitoring/diagnostics';
 import { listMonitoringPairs } from '@/lib/monitoring/service';
 import { createClient } from '@/lib/supabase/server';
 import {
@@ -77,7 +78,8 @@ export default async function MonitoringPage({ searchParams }: MonitoringPagePro
           const symbolOrder = a.displayName.localeCompare(b.displayName);
           return symbolOrder !== 0 ? symbolOrder : a.timeframe.localeCompare(b.timeframe);
         });
-    } catch {
+    } catch (error) {
+      logMonitoringDiagnostic('monitoring_read', error);
       loadError = ERROR_MESSAGES.save;
     }
   }

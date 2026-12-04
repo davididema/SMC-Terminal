@@ -7,6 +7,7 @@ import type { MonitoredPairRecord } from '@/lib/persistence/store';
 import { getPersistenceStore } from '@/lib/persistence/server';
 import { createClient } from '@/lib/supabase/server';
 import { MonitoringConfigValidationError } from '@/lib/monitoring/config';
+import { logMonitoringDiagnostic } from '@/lib/monitoring/diagnostics';
 import {
   addMonitoringPair,
   removeMonitoringPair,
@@ -48,6 +49,7 @@ export async function addMonitoredPairAction(formData: FormData): Promise<void> 
     if (error instanceof MonitoringConfigValidationError) {
       redirect('/monitoring?error=invalid');
     }
+    logMonitoringDiagnostic('monitoring_save', error);
     redirect('/monitoring?error=save');
   }
 
@@ -73,6 +75,7 @@ export async function setMonitoredPairEnabledAction(
     if (error instanceof MonitoringConfigValidationError) {
       redirect('/monitoring?error=invalid');
     }
+    logMonitoringDiagnostic('monitoring_save', error);
     redirect('/monitoring?error=save');
   }
 
@@ -94,6 +97,7 @@ export async function removeMonitoredPairAction(
     if (error instanceof MonitoringConfigValidationError) {
       redirect('/monitoring?error=invalid');
     }
+    logMonitoringDiagnostic('monitoring_save', error);
     redirect('/monitoring?error=save');
   }
 
