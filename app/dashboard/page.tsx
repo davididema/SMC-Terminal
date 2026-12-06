@@ -45,6 +45,7 @@ import { RecoveryChunkCoordinator } from '@/lib/deriv/history-chunks';
 import { resumeStaleRecovery } from '@/lib/deriv/recovery-resume';
 import { isSelectedPair } from '@/lib/deriv/selection';
 import { useSignalNotifications } from '@/hooks/useSignalNotifications';
+import { usePushNotifications } from '@/hooks/usePushNotifications';
 import { isNotificationTestEnabled } from '@/lib/notifications/test-signal';
 
 // UI Components
@@ -136,6 +137,12 @@ export default function DashboardPage() {
     enableDesktop,
     setSoundEnabled,
   } = useSignalNotifications();
+
+  const {
+    state: pushState,
+    enable: enablePush,
+    disable: disablePush,
+  } = usePushNotifications();
 
   // Development-only notification delivery test control. `process.env.NODE_ENV`
   // is statically replaced by Next.js, so this is false in production builds and
@@ -860,6 +867,9 @@ export default function DashboardPage() {
         onEnableDesktop={enableDesktop}
         soundEnabled={preferences.sound}
         onToggleSound={setSoundEnabled}
+        pushState={pushState}
+        onEnablePush={() => void enablePush()}
+        onDisablePush={() => void disablePush()}
         storageAvailable={storageAvailable}
         onSendTestNotification={notificationTestEnabled ? sendTestNotification : undefined}
         isOpen={isNotificationOpen}

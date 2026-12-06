@@ -13,6 +13,7 @@ interface RenderOverrides {
   desktopState?: DesktopPermissionState;
   desktopPreferenceEnabled?: boolean;
   soundEnabled?: boolean;
+  pushState?: 'checking' | 'unsupported' | 'unavailable' | 'denied' | 'disabled' | 'enabling' | 'disabling' | 'enabled' | 'error';
   storageAvailable?: boolean;
   onSendTestNotification?: () => void;
 }
@@ -28,6 +29,9 @@ function render(overrides: RenderOverrides = {}): string {
       onEnableDesktop: () => {},
       soundEnabled: overrides.soundEnabled ?? false,
       onToggleSound: () => {},
+      pushState: overrides.pushState ?? 'disabled',
+      onEnablePush: () => {},
+      onDisablePush: () => {},
       storageAvailable: overrides.storageAvailable ?? false,
       onSendTestNotification: overrides.onSendTestNotification,
     })

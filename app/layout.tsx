@@ -4,6 +4,7 @@ import './globals.css';
 export const metadata: Metadata = {
   title: 'SMC Terminal | Real-Time Deriv Market Data',
   description: 'Real-time Deriv WebSocket market data and Smart Money Concepts (SMC) analysis terminal',
+  manifest: '/manifest.webmanifest',
 };
 
 export default function RootLayout({

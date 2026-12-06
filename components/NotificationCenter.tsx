@@ -8,6 +8,7 @@ import {
   isDesktopDeliveryActive,
   type DesktopPermissionState,
 } from '@/lib/notifications/desktop';
+import type { PushUiState } from '@/hooks/usePushNotifications';
 
 // Compile-time gate. Next.js statically replaces `process.env.NODE_ENV`, so in a
 // production build this is the literal `false` and the dev test control below is
@@ -24,6 +25,9 @@ interface NotificationCenterProps {
   onEnableDesktop: () => void;
   soundEnabled: boolean;
   onToggleSound: (value: boolean) => void;
+  pushState: PushUiState;
+  onEnablePush: () => void;
+  onDisablePush: () => void;
   storageAvailable?: boolean;
   /**
    * Development-only manual delivery test. When omitted (as in production) the
@@ -45,6 +49,9 @@ export function NotificationCenter({
   onEnableDesktop,
   soundEnabled,
   onToggleSound,
+  pushState,
+  onEnablePush,
+  onDisablePush,
   storageAvailable = false,
   onSendTestNotification,
   isOpen = true,
@@ -143,6 +150,50 @@ export function NotificationCenter({
             )}
           </div>
 
+          <div className="notification-setting">
+            {pushState === 'enabled' ? (
+              <>
+                <span className="notification-setting-status ok">
+                  Background push enabled for this device
+                </span>
+                <button className="header-btn" onClick={onDisablePush}>
+                  DISABLE BACKGROUND PUSH
+                </button>
+              </>
+            ) : pushState === 'disabled' || pushState === 'error' ? (
+              <>
+                <button className="header-btn" onClick={onEnablePush}>
+                  ENABLE BACKGROUND PUSH
+                </button>
+                {pushState === 'error' && (
+                  <span className="notification-setting-status warn">
+                    Background push could not be updated
+                  </span>
+                )}
+              </>
+            ) : pushState === 'enabling' || pushState === 'disabling' ? (
+              <span className="notification-setting-status muted">
+                Updating background push&hellip;
+              </span>
+            ) : pushState === 'denied' ? (
+              <span className="notification-setting-status warn">
+                Background push blocked &mdash; allow notifications in your browser settings
+              </span>
+            ) : pushState === 'unsupported' ? (
+              <span className="notification-setting-status muted">
+                Background push unavailable in this browser
+              </span>
+            ) : pushState === 'unavailable' ? (
+              <span className="notification-setting-status muted">
+                Background push is not configured on the server
+              </span>
+            ) : (
+              <span className="notification-setting-status muted">
+                Checking background push&hellip;
+              </span>
+            )}
+          </div>
+
           <label className="notification-setting notification-toggle">
             <input
               type="checkbox"
@@ -161,8 +212,8 @@ export function NotificationCenter({
           )}
 
           <div className="notification-note">
-            Desktop alerts require this dashboard to stay open. Background and closed-browser
-            alerts are planned for a later phase.
+            Desktop alerts require this dashboard to stay open. Background push is delivered by
+            the server worker even when this dashboard is closed.
             {!storageAvailable && ' Preferences cannot be saved in this browser context.'}
           </div>
         </div>
