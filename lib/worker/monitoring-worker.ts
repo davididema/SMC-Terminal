@@ -7,6 +7,8 @@
  * persistence store. It never re-implements strategy, market data, or delivery.
  */
 
+import { hostname } from 'node:os';
+
 import { LeaseOwnershipError, type PersistenceStore } from '../persistence/store';
 import {
   listEnabledMonitoringPairs,
@@ -186,12 +188,27 @@ export class MonitoringWorker {
   public async start(): Promise<boolean> {
     if (this.running) return true;
 
-    const lease = await this.store.acquireLease({
+    const now = this.now();
+    const leaseAcquireArgs = {
       workerId: this.workerId,
       leaseKey: this.leaseKey,
       ttlSeconds: this.leaseTtlSeconds,
-      now: this.now(),
-    });
+      now,
+    };
+    this.logger.info(
+      `[diagnostic] lease-acquire-attempt ${JSON.stringify({
+        jsNowIso: leaseAcquireArgs.now.toISOString(),
+        jsNowMs: leaseAcquireArgs.now.getTime(),
+        dateNowMs: Date.now(),
+        workerId: leaseAcquireArgs.workerId,
+        leaseKey: leaseAcquireArgs.leaseKey,
+        leaseTtlSeconds: leaseAcquireArgs.ttlSeconds,
+        processPid: process.pid,
+        hostname: hostname(),
+      })}`
+    );
+
+    const lease = await this.store.acquireLease(leaseAcquireArgs);
     if (!lease) {
       this.logger.warn(`lease "${this.leaseKey}" is owned by another worker`);
       return false;
