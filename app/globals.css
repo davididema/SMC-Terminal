@@ -1798,6 +1798,7 @@ body {
   min-width: 48px;
   transition: all 0.15s ease;
   position: relative;
+  text-decoration: none;
 }
 
 .mobile-nav-btn:hover {

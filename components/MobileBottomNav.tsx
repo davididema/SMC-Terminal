@@ -1,6 +1,7 @@
 'use client';
 
 import React from 'react';
+import Link from 'next/link';
 
 export type MobileTab = 'overview' | 'chart' | 'analysis' | 'events';
 
@@ -128,6 +129,31 @@ export function MobileBottomNav({
         </div>
         <span className="mobile-nav-label">Events</span>
       </button>
+
+      <Link
+        href="/monitoring"
+        id="nav-btn-monitoring"
+        className="mobile-nav-btn"
+        aria-label="Monitoring"
+      >
+        <div className="mobile-nav-icon-wrap">
+          <svg
+            width="20"
+            height="20"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z" />
+            <circle cx="12" cy="12" r="2.5" />
+          </svg>
+        </div>
+        <span className="mobile-nav-label">Monitoring</span>
+      </Link>
     </nav>
   );
 }
