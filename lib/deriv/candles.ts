@@ -406,6 +406,53 @@ export interface RecoveryRequirement {
 }
 
 /**
+ * The exact reason a recovery response was accepted or refused.
+ *
+ * This is a diagnostic classification only: it never influences whether a
+ * recovery is accepted. The recovery decision remains exactly as before.
+ */
+export type RecoveryDiagnosticReason =
+  | 'recovery-complete'
+  | 'not-required'
+  | 'no-candle-state'
+  | 'empty-response'
+  | 'no-requirement'
+  | 'no-valid-entries'
+  | 'anchor-missing'
+  | 'interrupted-missing'
+  | 'live-edge-not-reached'
+  | 'interior-periods-missing'
+  | 'coverage-refused';
+
+/**
+ * A bounded, secret-free description of the last recovery decision for a pair.
+ *
+ * It exists purely for diagnostics. Recorded values never participate in a
+ * recovery decision, validation, or evaluation.
+ */
+export interface RecoveryDiagnostic {
+  symbol: string;
+  timeframe: Timeframe;
+  reason: RecoveryDiagnosticReason;
+  recoveryEpoch: number | null;
+  interruptedEpoch: number | null;
+  liveEpoch: number | null;
+  periodSeconds: number | null;
+  requiredCount: number | null;
+  receivedCandleCount: number;
+  validCandleCount: number;
+  admittedCandleCount: number;
+  rejectedCandleCount: number;
+  newestEpoch: number | null;
+  missingCandleCount: number;
+  /** At most 8 sample epochs; never a full period list or candle payload. */
+  missingSample: number[];
+  recoveryAttempts: number;
+}
+
+type RecoveryDiagnosticInput = Omit<RecoveryDiagnostic, 'symbol' | 'timeframe'>;
+
+/**
  * The required periods a recovery response does not contain.
  *
  * The required periods are the ones between the oldest gap anchor and the
@@ -452,6 +499,15 @@ export function findMissingRequiredPeriods(
     missing.push(period);
   }
   return missing;
+}
+
+/** The newest epoch of a list, or null when it is empty. */
+function newestEpochOf(epochs: readonly number[]): number | null {
+  let newest: number | null = null;
+  for (const epoch of epochs) {
+    if (newest === null || epoch > newest) newest = epoch;
+  }
+  return newest;
 }
 
 /**
@@ -532,6 +588,11 @@ export class CandleManager {
    * can be reported instead of disappearing silently.
    */
   private historyAdmissions = new Map<string, HistoryAdmissionSummary>();
+  /**
+   * The most recent recovery decision per pair, so an incomplete recovery can
+   * be explained without changing the recovery behavior itself.
+   */
+  private recoveryDiagnostics = new Map<string, RecoveryDiagnostic>();
 
   constructor(maxHistory = 1000) {
     this.maxHistory = maxHistory;
@@ -810,6 +871,72 @@ export class CandleManager {
     return this.historyAdmissions.get(historyKey(symbol, timeframe)) ?? null;
   }
 
+  /**
+   * The most recent recovery decision for a pair, or null when the pair was
+   * never offered a recovery response. Diagnostics only: never used to decide a
+   * recovery.
+   */
+  public getLastRecoveryDiagnostic(
+    symbol: string,
+    timeframe: Timeframe
+  ): RecoveryDiagnostic | null {
+    return this.recoveryDiagnostics.get(historyKey(symbol, timeframe)) ?? null;
+  }
+
+  private recordRecoveryDiagnostic(
+    symbol: string,
+    timeframe: Timeframe,
+    diagnostic: RecoveryDiagnosticInput
+  ): void {
+    try {
+      this.recoveryDiagnostics.set(historyKey(symbol, timeframe), {
+        symbol,
+        timeframe,
+        ...diagnostic,
+      });
+    } catch {
+      // A diagnostic must never alter recovery behavior.
+    }
+  }
+
+  private missingPeriodDiagnostic(
+    requirement: RecoveryRequirement | null,
+    recoveredEpochs: readonly number[]
+  ): { count: number; sample: number[] } {
+    if (!requirement) return { count: 0, sample: [] };
+    try {
+      const missing = findMissingRequiredPeriods(requirement, recoveredEpochs);
+      return { count: missing.length, sample: missing.slice(0, 8) };
+    } catch {
+      return { count: 0, sample: [] };
+    }
+  }
+
+  private explainCoverageFailure(
+    requirement: RecoveryRequirement,
+    recoveredEpochs: readonly number[],
+    missingCount: number
+  ): RecoveryDiagnosticReason {
+    const anchorIsClosure =
+      requirement.category !== undefined &&
+      isClosurePeriod(requirement.recoveryEpoch, requirement.category);
+    if (!anchorIsClosure && !recoveredEpochs.includes(requirement.recoveryEpoch)) {
+      return 'anchor-missing';
+    }
+    if (
+      requirement.interruptedEpoch !== null &&
+      !recoveredEpochs.includes(requirement.interruptedEpoch)
+    ) {
+      return 'interrupted-missing';
+    }
+    const newest = newestEpochOf(recoveredEpochs) ?? 0;
+    if (newest < requirement.liveEpoch - requirement.periodSeconds) {
+      return 'live-edge-not-reached';
+    }
+    if (missingCount > 0) return 'interior-periods-missing';
+    return 'coverage-refused';
+  }
+
   /** Remember what a validated response contributed to the pair. */
   private recordAdmission(
     symbol: string,
@@ -1043,11 +1170,55 @@ export class CandleManager {
   ): boolean {
     const symState = this.getOrCreateSymbolState(symbol);
     const tfState = symState.timeframes.get(timeframe);
-    if (!tfState || candles.length === 0) return false;
+    const receivedCandleCount = candles.length;
+
+    if (!tfState) {
+      this.recordRecoveryDiagnostic(symbol, timeframe, {
+        reason: 'no-candle-state',
+        recoveryEpoch: null,
+        interruptedEpoch: null,
+        liveEpoch: null,
+        periodSeconds: null,
+        requiredCount: null,
+        receivedCandleCount,
+        validCandleCount: 0,
+        admittedCandleCount: 0,
+        rejectedCandleCount: 0,
+        newestEpoch: null,
+        missingCandleCount: 0,
+        missingSample: [],
+        recoveryAttempts: 0,
+      });
+      return false;
+    }
+
+    if (receivedCandleCount === 0) {
+      const requirement = this.getRecoveryRequirement(symbol, timeframe);
+      const missing = this.missingPeriodDiagnostic(requirement, []);
+      this.recordRecoveryDiagnostic(symbol, timeframe, {
+        reason: 'empty-response',
+        recoveryEpoch: requirement?.recoveryEpoch ?? tfState.recoveryEpoch,
+        interruptedEpoch: requirement?.interruptedEpoch ?? tfState.interruptedEpoch,
+        liveEpoch: requirement?.liveEpoch ?? null,
+        periodSeconds: requirement?.periodSeconds ?? tfState.periodSeconds,
+        requiredCount: requirement?.requiredCount ?? null,
+        receivedCandleCount,
+        validCandleCount: 0,
+        admittedCandleCount: 0,
+        rejectedCandleCount: 0,
+        newestEpoch: null,
+        missingCandleCount: missing.count,
+        missingSample: missing.sample,
+        recoveryAttempts: tfState.recoveryAttempts,
+      });
+      return false;
+    }
 
     const validation = validateHistoryCandles(candles, tfState.periodSeconds);
     const summary = this.recordAdmission(symbol, timeframe, validation);
     const valid = validation.valid;
+    const epochs = valid.map((c) => c.epoch);
+    const newestEpoch = newestEpochOf(epochs);
 
     if (!tfState.recoveryRequired) {
       // No interruption is pending: the response is an ordinary backfill.
@@ -1056,12 +1227,44 @@ export class CandleManager {
         this.applySeededHistory(symState, tfState, valid);
         summary.admitted = valid.length;
       }
+      this.recordRecoveryDiagnostic(symbol, timeframe, {
+        reason: 'not-required',
+        recoveryEpoch: tfState.recoveryEpoch,
+        interruptedEpoch: tfState.interruptedEpoch,
+        liveEpoch: null,
+        periodSeconds: tfState.periodSeconds,
+        requiredCount: null,
+        receivedCandleCount,
+        validCandleCount: valid.length,
+        admittedCandleCount: summary.admitted,
+        rejectedCandleCount: summary.rejected,
+        newestEpoch,
+        missingCandleCount: 0,
+        missingSample: [],
+        recoveryAttempts: tfState.recoveryAttempts,
+      });
       return true;
     }
 
     const requirement = this.getRecoveryRequirement(symbol, timeframe);
     if (!requirement) {
       tfState.recoveryAttempts += 1;
+      this.recordRecoveryDiagnostic(symbol, timeframe, {
+        reason: 'no-requirement',
+        recoveryEpoch: tfState.recoveryEpoch,
+        interruptedEpoch: tfState.interruptedEpoch,
+        liveEpoch: null,
+        periodSeconds: tfState.periodSeconds,
+        requiredCount: null,
+        receivedCandleCount,
+        validCandleCount: valid.length,
+        admittedCandleCount: 0,
+        rejectedCandleCount: summary.rejected,
+        newestEpoch,
+        missingCandleCount: 0,
+        missingSample: [],
+        recoveryAttempts: tfState.recoveryAttempts,
+      });
       return false;
     }
 
@@ -1069,16 +1272,49 @@ export class CandleManager {
       // Nothing admissible: the gap stays open and the next attempt asks for a
       // wider window.
       tfState.recoveryAttempts += 1;
+      const missing = this.missingPeriodDiagnostic(requirement, []);
+      this.recordRecoveryDiagnostic(symbol, timeframe, {
+        reason: 'no-valid-entries',
+        recoveryEpoch: requirement.recoveryEpoch,
+        interruptedEpoch: requirement.interruptedEpoch,
+        liveEpoch: requirement.liveEpoch,
+        periodSeconds: requirement.periodSeconds,
+        requiredCount: requirement.requiredCount,
+        receivedCandleCount,
+        validCandleCount: 0,
+        admittedCandleCount: 0,
+        rejectedCandleCount: summary.rejected,
+        newestEpoch: null,
+        missingCandleCount: missing.count,
+        missingSample: missing.sample,
+        recoveryAttempts: tfState.recoveryAttempts,
+      });
       return false;
     }
 
     // The coverage is computed from the VALID entries only: an invalid entry
     // can never stand in for a required period.
-    const epochs = valid.map((c) => c.epoch);
     if (!isRecoveryCovered(requirement, epochs)) {
       // The response did not bridge the gap: the next attempt asks for a wider
       // window.
       tfState.recoveryAttempts += 1;
+      const missing = this.missingPeriodDiagnostic(requirement, epochs);
+      this.recordRecoveryDiagnostic(symbol, timeframe, {
+        reason: this.explainCoverageFailure(requirement, epochs, missing.count),
+        recoveryEpoch: requirement.recoveryEpoch,
+        interruptedEpoch: requirement.interruptedEpoch,
+        liveEpoch: requirement.liveEpoch,
+        periodSeconds: requirement.periodSeconds,
+        requiredCount: requirement.requiredCount,
+        receivedCandleCount,
+        validCandleCount: valid.length,
+        admittedCandleCount: 0,
+        rejectedCandleCount: summary.rejected,
+        newestEpoch,
+        missingCandleCount: missing.count,
+        missingSample: missing.sample,
+        recoveryAttempts: tfState.recoveryAttempts,
+      });
       return false;
     }
 
@@ -1088,6 +1324,23 @@ export class CandleManager {
     // incomplete, and the pair would then finalize it as a valid close.
     if (tfState.interruptedEpoch !== null && !epochs.includes(tfState.interruptedEpoch)) {
       tfState.recoveryAttempts += 1;
+      const missing = this.missingPeriodDiagnostic(requirement, epochs);
+      this.recordRecoveryDiagnostic(symbol, timeframe, {
+        reason: 'interrupted-missing',
+        recoveryEpoch: requirement.recoveryEpoch,
+        interruptedEpoch: requirement.interruptedEpoch,
+        liveEpoch: requirement.liveEpoch,
+        periodSeconds: requirement.periodSeconds,
+        requiredCount: requirement.requiredCount,
+        receivedCandleCount,
+        validCandleCount: valid.length,
+        admittedCandleCount: 0,
+        rejectedCandleCount: summary.rejected,
+        newestEpoch,
+        missingCandleCount: missing.count,
+        missingSample: missing.sample,
+        recoveryAttempts: tfState.recoveryAttempts,
+      });
       return false;
     }
 
@@ -1097,6 +1350,22 @@ export class CandleManager {
     tfState.recoveryEpoch = null;
     tfState.recoveryRequired = false;
     tfState.recoveryAttempts = 0;
+    this.recordRecoveryDiagnostic(symbol, timeframe, {
+      reason: 'recovery-complete',
+      recoveryEpoch: requirement.recoveryEpoch,
+      interruptedEpoch: requirement.interruptedEpoch,
+      liveEpoch: requirement.liveEpoch,
+      periodSeconds: requirement.periodSeconds,
+      requiredCount: requirement.requiredCount,
+      receivedCandleCount,
+      validCandleCount: valid.length,
+      admittedCandleCount: summary.admitted,
+      rejectedCandleCount: summary.rejected,
+      newestEpoch,
+      missingCandleCount: 0,
+      missingSample: [],
+      recoveryAttempts: tfState.recoveryAttempts,
+    });
     return true;
   }
 
@@ -1263,5 +1532,6 @@ export class CandleManager {
   public clear(): void {
     this.states.clear();
     this.historyAdmissions.clear();
+    this.recoveryDiagnostics.clear();
   }
 }

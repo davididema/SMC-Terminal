@@ -13,6 +13,7 @@ import {
   LiveAcquisitionAdapter,
   type MonitoringObservation,
   type MonitoredPair,
+  type RecoveryDiagnosticEvent,
 } from '../monitoring/live-acquisition';
 import {
   MonitoringCore,
@@ -43,6 +44,8 @@ export interface MonitoringRuntimeOptions {
   historyCount: number;
   restoredEpochs: RestoredPairEpoch[];
   onCandidate: (candidate: WorkerCandidate) => void;
+  /** Optional bounded diagnostic sink for incomplete recovery attempts. */
+  onDiagnostic?: (event: RecoveryDiagnosticEvent) => void;
 }
 
 export type MonitoringRuntimeFactory = (options: MonitoringRuntimeOptions) => MonitoringRuntime;
@@ -82,6 +85,7 @@ export function createLiveMonitoringRuntime(
     {
       pairs: options.pairs.map((pair) => ({ ...pair })),
       historyCount: options.historyCount,
+      onDiagnostic: options.onDiagnostic,
     }
   );
 

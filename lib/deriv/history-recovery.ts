@@ -85,6 +85,11 @@ export class HistoryRecoveryController {
     return this.attemptsFor(symbol, timeframe) < this.policy.maxAttempts;
   }
 
+  /** The retry budget that is still available for the pair (read-only). */
+  public remainingAttempts(symbol: string, timeframe: Timeframe): number {
+    return Math.max(0, this.policy.maxAttempts - this.attemptsFor(symbol, timeframe));
+  }
+
   /**
    * Consume a history request outcome.
    * - `success` resets the pair's retry budget and clears any pending timer.

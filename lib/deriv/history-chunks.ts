@@ -68,6 +68,27 @@ export { MAX_RECOVERY_CHUNKS };
  */
 export type RecoveryGapSize = 'single-request' | 'chunked' | 'oversized';
 
+/**
+ * The exact reason a chunked recovery cycle ended.
+ *
+ * Diagnostic classification only: it never changes which cycle outcome is
+ * reported or whether the pair is released.
+ */
+export type RecoveryCycleReason =
+  | 'recovery-complete'
+  | 'oversized'
+  | 'abandoned'
+  | 'window-failed-or-empty'
+  | 'window-did-not-extend'
+  | 'requirement-cleared'
+  | 'coverage-refused'
+  | 'interior-hole'
+  | 'anchor-not-reached'
+  | 'chunk-budget-spent'
+  | 'manager-refused'
+  | 'admits-nothing'
+  | 'unknown';
+
 /** The bounded plan for a pair's recovery gap. */
 export interface RecoveryChunkPlan {
   /** The oldest required period boundary. */
@@ -177,6 +198,19 @@ export interface RecoveryCycleResult {
   requiredCount: number;
   /** The number of bounded requests the cycle was allowed to issue. */
   maxChunks: number;
+  /** Exact reason the cycle ended (diagnostics only). */
+  reason?: RecoveryCycleReason;
+  /** Bounded recovery diagnostics; never raw candle payloads. */
+  recoveryEpoch?: number;
+  interruptedEpoch?: number | null;
+  liveEpoch?: number;
+  periodSeconds?: number;
+  newestEpoch?: number | null;
+  validCandleCount?: number;
+  missingCandleCount?: number;
+  /** At most 8 sample epochs. */
+  missingSample?: number[];
+  recoveryAttempts?: number;
 }
 
 /** What a call to `RecoveryChunkCoordinator.start` decided. */
@@ -190,6 +224,14 @@ interface RecoveryCycle {
   /** The identity of this cycle. A response of a superseded cycle is ignored. */
   id: number;
   plan: RecoveryChunkPlan;
+  /** The requirement the cycle was started for (diagnostics only). */
+  requirement: RecoveryRequirement;
+  /** The number of valid entries the combined history delivered so far. */
+  validCount: number;
+  /** The number of required periods that were missing so far. */
+  missingCount: number;
+  /** At most 8 sample missing epochs (diagnostics only). */
+  missingSample: number[];
   /** The raw entries every window delivered so far (deduplicated by epoch). */
   entries: HistoryCandleData[];
   /** The epochs that were already collected (the windows overlap by design). */
@@ -291,13 +333,17 @@ export class RecoveryChunkCoordinator {
     if (plan.size === 'single-request') return { kind: 'single-request' };
 
     if (plan.size === 'oversized') {
-      this.reportOversized(symbol, timeframe, plan);
+      this.reportOversized(symbol, timeframe, plan, requirement);
       return { kind: 'oversized', plan };
     }
 
     const cycle: RecoveryCycle = {
       id: this.nextCycleId,
       plan,
+      requirement,
+      validCount: 0,
+      missingCount: 0,
+      missingSample: [],
       entries: [],
       seenEpochs: new Set<number>(),
       requests: 0,
@@ -339,9 +385,19 @@ export class RecoveryChunkCoordinator {
   private reportOversized(
     symbol: string,
     timeframe: Timeframe,
-    plan: RecoveryChunkPlan
+    plan: RecoveryChunkPlan,
+    requirement: RecoveryRequirement
   ): void {
     this.controller?.handleOutcome(symbol, timeframe, 'failure');
+    let missingSample: number[] = [];
+    let missingCount = plan.requiredCount;
+    try {
+      const missing = findMissingRequiredPeriods(requirement, []);
+      missingCount = missing.length;
+      missingSample = missing.slice(0, 8);
+    } catch {
+      missingSample = [];
+    }
     this.onCycleEnd?.({
       symbol,
       timeframe,
@@ -356,6 +412,17 @@ export class RecoveryChunkCoordinator {
       recoveryPending: this.manager.isRecoveryRequired(symbol, timeframe),
       requiredCount: plan.requiredCount,
       maxChunks: plan.maxChunks,
+      reason: 'oversized',
+      recoveryEpoch: requirement.recoveryEpoch,
+      interruptedEpoch: requirement.interruptedEpoch,
+      liveEpoch: requirement.liveEpoch,
+      periodSeconds: requirement.periodSeconds,
+      newestEpoch: null,
+      validCandleCount: 0,
+      missingCandleCount: missingCount,
+      missingSample,
+      recoveryAttempts:
+        this.manager.getTimeframeState(symbol, timeframe)?.recoveryAttempts ?? 0,
     });
   }
 
@@ -369,7 +436,7 @@ export class RecoveryChunkCoordinator {
     if (cycle.requests >= cycle.plan.maxChunks) {
       // The bounded chunk budget is spent: the gap stays open and the pair
       // keeps its bounded retry budget.
-      this.finish(symbol, timeframe, cycle, 'failure');
+      this.finish(symbol, timeframe, cycle, 'failure', 'chunk-budget-spent');
       return;
     }
 
@@ -432,14 +499,14 @@ export class RecoveryChunkCoordinator {
       // recovery itself).
       this.cycles.delete(key);
       this.controller?.handleOutcome(symbol, timeframe, 'abandoned');
-      this.emit(symbol, timeframe, cycle, 'abandoned', false, 0);
+      this.emit(symbol, timeframe, cycle, 'abandoned', false, 0, 'abandoned');
       return;
     }
 
     if (outcome !== 'success' || !Array.isArray(candles) || candles.length === 0) {
       // A failed or empty window leaves the gap open. The budget is consumed
       // (never reset), so the cycle cannot be repeated without end.
-      this.finish(symbol, timeframe, cycle, 'failure');
+      this.finish(symbol, timeframe, cycle, 'failure', 'window-failed-or-empty');
       return;
     }
 
@@ -450,7 +517,7 @@ export class RecoveryChunkCoordinator {
     // the very same window until the chunk budget is spent.
     const issuedBoundary = cycle.issuedBoundary;
     if (issuedBoundary !== null && (cycle.boundary === null || cycle.boundary >= issuedBoundary)) {
-      this.finish(symbol, timeframe, cycle, 'failure');
+      this.finish(symbol, timeframe, cycle, 'failure', 'window-did-not-extend');
       return;
     }
 
@@ -459,7 +526,7 @@ export class RecoveryChunkCoordinator {
       // The pair needs no recovery any more: the cycle has nothing to bridge.
       this.cycles.delete(key);
       this.controller?.handleOutcome(symbol, timeframe, 'success');
-      this.emit(symbol, timeframe, cycle, 'success', true, 0);
+      this.emit(symbol, timeframe, cycle, 'success', true, 0, 'requirement-cleared');
       return;
     }
 
@@ -469,22 +536,23 @@ export class RecoveryChunkCoordinator {
     const validation = validateHistoryCandles(cycle.entries, requirement.periodSeconds);
     cycle.rejected = validation.rejections.length;
     cycle.rejections = validation.rejections.slice(0, MAX_HISTORY_REJECTIONS_REPORTED);
+    const validEpochs = validation.valid.map((c) => c.epoch);
+    cycle.validCount = validation.valid.length;
 
-    if (isRecoveryCovered(requirement, validation.valid.map((c) => c.epoch))) {
+    if (isRecoveryCovered(requirement, validEpochs)) {
       // The whole required interval is present. The pair may be released.
-      this.finish(symbol, timeframe, cycle, 'success');
+      this.finish(symbol, timeframe, cycle, 'success', 'recovery-complete');
       return;
     }
 
-    const missing = findMissingRequiredPeriods(
-      requirement,
-      validation.valid.map((c) => c.epoch)
-    );
+    const missing = findMissingRequiredPeriods(requirement, validEpochs);
+    cycle.missingCount = missing.length;
+    cycle.missingSample = missing.slice(0, 8);
     if (missing.length === 0) {
       // Every required period is present, yet the coverage refuses: the
       // interrupted period or the live edge is missing. Older windows cannot
       // deliver it, so the gap stays open.
-      this.finish(symbol, timeframe, cycle, 'failure');
+      this.finish(symbol, timeframe, cycle, 'failure', 'coverage-refused');
       return;
     }
 
@@ -504,7 +572,7 @@ export class RecoveryChunkCoordinator {
     if (oldestDelivered === null || oldestMissing >= oldestDelivered) {
       // The provider skipped periods inside the delivered range: a hole in the
       // middle of the history can never be bridged by another window.
-      this.finish(symbol, timeframe, cycle, 'failure');
+      this.finish(symbol, timeframe, cycle, 'failure', 'interior-hole');
       return;
     }
 
@@ -512,7 +580,7 @@ export class RecoveryChunkCoordinator {
       // The cycle already reached the anchor of the gap and the gap is still
       // open: the provider does not deliver the missing periods. Requesting
       // another window would ask for the very same data again.
-      this.finish(symbol, timeframe, cycle, 'failure');
+      this.finish(symbol, timeframe, cycle, 'failure', 'anchor-not-reached');
       return;
     }
 
@@ -553,7 +621,8 @@ export class RecoveryChunkCoordinator {
     symbol: string,
     timeframe: Timeframe,
     cycle: RecoveryCycle,
-    outcome: HistoryRequestOutcome
+    outcome: HistoryRequestOutcome,
+    reason: RecoveryCycleReason = 'unknown'
   ): void {
     const key = historyKey(symbol, timeframe);
     this.cycles.delete(key);
@@ -568,15 +637,19 @@ export class RecoveryChunkCoordinator {
         // The manager refused the combined history (its requirement moved on
         // while the windows were fetched): the pair stays blocked.
         finalOutcome = 'failure';
+        reason = 'manager-refused';
       } else {
         const admission = this.manager.getLastHistoryAdmission(symbol, timeframe);
         admitted = admission ? admission.admitted : 0;
-        if (admitted === 0) finalOutcome = 'failure';
+        if (admitted === 0) {
+          finalOutcome = 'failure';
+          reason = 'admits-nothing';
+        }
       }
     }
 
     this.controller?.handleOutcome(symbol, timeframe, finalOutcome);
-    this.emit(symbol, timeframe, cycle, finalOutcome, recoveryComplete, admitted);
+    this.emit(symbol, timeframe, cycle, finalOutcome, recoveryComplete, admitted, reason);
   }
 
   private emit(
@@ -585,7 +658,8 @@ export class RecoveryChunkCoordinator {
     cycle: RecoveryCycle,
     outcome: HistoryRequestOutcome,
     recoveryComplete: boolean,
-    admitted: number
+    admitted: number,
+    reason: RecoveryCycleReason = 'unknown'
   ): void {
     this.onCycleEnd?.({
       symbol,
@@ -601,6 +675,17 @@ export class RecoveryChunkCoordinator {
       recoveryPending: this.manager.isRecoveryRequired(symbol, timeframe),
       requiredCount: cycle.plan.requiredCount,
       maxChunks: cycle.plan.maxChunks,
+      reason,
+      recoveryEpoch: cycle.requirement.recoveryEpoch,
+      interruptedEpoch: cycle.requirement.interruptedEpoch,
+      liveEpoch: cycle.requirement.liveEpoch,
+      periodSeconds: cycle.requirement.periodSeconds,
+      newestEpoch: cycle.newestEpoch,
+      validCandleCount: cycle.validCount,
+      missingCandleCount: cycle.missingCount,
+      missingSample: cycle.missingSample,
+      recoveryAttempts:
+        this.manager.getTimeframeState(symbol, timeframe)?.recoveryAttempts ?? 0,
     });
   }
 }

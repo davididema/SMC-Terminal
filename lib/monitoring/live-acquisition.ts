@@ -32,6 +32,7 @@ import {
   Candle,
   describeHistoryRejections,
   type HistoryRejection,
+  type RecoveryDiagnostic,
 } from '../deriv/candles';
 import type { ConnectionStatus } from '../deriv/websocket';
 import type { FeedState, FeedStatus } from '../deriv/feed';
@@ -98,6 +99,45 @@ export interface LiveAcquisitionConfig {
   pairs: MonitoredPair[];
   /** Historical candle count requested per pair (default 100). */
   historyCount?: number;
+  /**
+   * Optional bounded diagnostic sink for incomplete recoveries. It receives
+   * only counts, epochs, reason codes and symbols - never credentials or raw
+   * candle payloads. Diagnostics never influence acquisition or evaluation.
+   */
+  onDiagnostic?: (event: RecoveryDiagnosticEvent) => void;
+}
+
+/**
+ * A bounded, secret-free description of an incomplete recovery.
+ *
+ * It is emitted for single-request and chunked `recovery-incomplete` outcomes
+ * so the worker can explain why a pair remains blocked.
+ */
+export interface RecoveryDiagnosticEvent {
+  source: 'single-request' | 'chunked';
+  at: Date;
+  pairKey: string;
+  symbolId: string;
+  timeframe: Timeframe;
+  outcome: 'recovery-incomplete';
+  reason: string;
+  recoveryEpoch: number | null;
+  interruptedEpoch: number | null;
+  liveEpoch: number | null;
+  periodSeconds: number | null;
+  requiredCount: number | null;
+  requestCount: number;
+  receivedCandleCount: number;
+  validCandleCount: number;
+  admittedCandleCount: number;
+  rejectedCandleCount: number;
+  newestEpoch: number | null;
+  missingCandleCount: number;
+  /** At most 8 sample epochs; never a full period list or candle payload. */
+  missingSample: number[];
+  recoveryAttempts: number;
+  retryAttempts: number;
+  remainingRetryBudget: number;
 }
 
 /** Structured observation emitted for a caller/runner. Never a notification. */
@@ -214,6 +254,7 @@ export class LiveAcquisitionAdapter {
   private readonly target: MonitoringEvaluationTarget;
   private readonly pairs: MonitoredPair[];
   private readonly historyCount: number;
+  private readonly onDiagnostic: ((event: RecoveryDiagnosticEvent) => void) | undefined;
 
   private readonly states = new Map<string, PairAcquisitionState>();
   private readonly bySymbol = new Map<string, MonitoredPair[]>();
@@ -242,6 +283,7 @@ export class LiveAcquisitionAdapter {
     this.target = target;
     this.pairs = config.pairs.map((p) => ({ ...p }));
     this.historyCount = config.historyCount ?? 100;
+    this.onDiagnostic = config.onDiagnostic;
     this.connectionStatus = source.getStatus();
 
     for (const pair of this.pairs) {
@@ -772,6 +814,7 @@ export class LiveAcquisitionAdapter {
         stage: 'recovery',
         message: `history gap for ${key} needs ${result.requiredCount} candles, which exceeds the bounded recovery budget of ${result.maxChunks} request(s): the pair stays blocked`,
       });
+      this.emitRecoveryDiagnostic(this.chunkRecoveryDiagnostic(result, key, st.historyAt));
       return;
     }
 
@@ -804,6 +847,77 @@ export class LiveAcquisitionAdapter {
       stage: 'recovery',
       message: `history recovery incomplete for ${key}: ${result.requestCount} bounded request(s) did not cover the gap completely`,
     });
+    this.emitRecoveryDiagnostic(this.chunkRecoveryDiagnostic(result, key, st.historyAt));
+  }
+
+  private chunkRecoveryDiagnostic(
+    result: RecoveryCycleResult,
+    pairKey: string,
+    at: Date
+  ): RecoveryDiagnosticEvent {
+    return {
+      source: 'chunked',
+      at,
+      pairKey,
+      symbolId: result.symbol,
+      timeframe: result.timeframe,
+      outcome: 'recovery-incomplete',
+      reason: result.reason ?? (result.oversized ? 'oversized' : 'unknown'),
+      recoveryEpoch: result.recoveryEpoch ?? null,
+      interruptedEpoch: result.interruptedEpoch ?? null,
+      liveEpoch: result.liveEpoch ?? null,
+      periodSeconds: result.periodSeconds ?? null,
+      requiredCount: result.requiredCount,
+      requestCount: result.requestCount,
+      receivedCandleCount: result.candleCount,
+      validCandleCount: result.validCandleCount ?? 0,
+      admittedCandleCount: result.admittedCandleCount,
+      rejectedCandleCount: result.rejectedCandleCount,
+      newestEpoch: result.newestEpoch ?? null,
+      missingCandleCount: result.missingCandleCount ?? 0,
+      missingSample: result.missingSample ?? [],
+      recoveryAttempts: result.recoveryAttempts ?? 0,
+      retryAttempts: this.recovery.attemptsFor(result.symbol, result.timeframe),
+      remainingRetryBudget: this.recovery.remainingAttempts(result.symbol, result.timeframe),
+    };
+  }
+
+  private singleRecoveryDiagnostic(
+    symbolId: string,
+    timeframe: Timeframe,
+    pairKey: string,
+    at: Date,
+    receivedCandleCount: number,
+    admission: { valid: number; admitted: number; rejected: number } | null
+  ): RecoveryDiagnosticEvent {
+    const diagnostic: RecoveryDiagnostic | null =
+      this.target.candleManager.getLastRecoveryDiagnostic(symbolId, timeframe);
+    const requirement = this.target.candleManager.getRecoveryRequirement(symbolId, timeframe);
+    return {
+      source: 'single-request',
+      at,
+      pairKey,
+      symbolId,
+      timeframe,
+      outcome: 'recovery-incomplete',
+      reason: diagnostic?.reason ?? 'coverage-refused',
+      recoveryEpoch: diagnostic?.recoveryEpoch ?? requirement?.recoveryEpoch ?? null,
+      interruptedEpoch: diagnostic?.interruptedEpoch ?? requirement?.interruptedEpoch ?? null,
+      liveEpoch: diagnostic?.liveEpoch ?? requirement?.liveEpoch ?? null,
+      periodSeconds: diagnostic?.periodSeconds ?? requirement?.periodSeconds ?? null,
+      requiredCount: diagnostic?.requiredCount ?? requirement?.requiredCount ?? null,
+      requestCount: 1,
+      receivedCandleCount: diagnostic?.receivedCandleCount ?? receivedCandleCount,
+      validCandleCount: diagnostic?.validCandleCount ?? admission?.valid ?? 0,
+      admittedCandleCount: diagnostic?.admittedCandleCount ?? admission?.admitted ?? 0,
+      rejectedCandleCount: diagnostic?.rejectedCandleCount ?? admission?.rejected ?? 0,
+      newestEpoch: diagnostic?.newestEpoch ?? null,
+      missingCandleCount: diagnostic?.missingCandleCount ?? 0,
+      missingSample: diagnostic?.missingSample ?? [],
+      recoveryAttempts: diagnostic?.recoveryAttempts ?? 0,
+      retryAttempts: this.recovery.attemptsFor(symbolId, timeframe),
+      remainingRetryBudget: this.recovery.remainingAttempts(symbolId, timeframe),
+    };
   }
 
   private applyHistoryOutcome(
@@ -849,6 +963,9 @@ export class LiveAcquisitionAdapter {
           this.recovery.reset(symbolId, timeframe);
           return;
         }
+        this.emitRecoveryDiagnostic(
+          this.singleRecoveryDiagnostic(symbolId, timeframe, key, st.historyAt, count, admission)
+        );
         this.emit({
           type: 'error',
           at: new Date(),
@@ -940,6 +1057,15 @@ export class LiveAcquisitionAdapter {
       stage: 'history',
       message: `history response for ${pairKey} rejected ${rejected} invalid candle(s): ${describeHistoryRejections(rejections)}`,
     });
+  }
+
+  private emitRecoveryDiagnostic(event: RecoveryDiagnosticEvent): void {
+    if (!this.onDiagnostic) return;
+    try {
+      this.onDiagnostic(event);
+    } catch (err) {
+      console.error('[LiveAcquisition] Error in diagnostic listener:', err);
+    }
   }
 
   private emit(observation: MonitoringObservation): void {

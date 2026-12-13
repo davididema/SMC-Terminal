@@ -380,6 +380,9 @@ export class MonitoringWorker {
         historyCount: this.historyCount,
         restoredEpochs,
         onCandidate: (candidate) => this.handleCandidate(candidate),
+        onDiagnostic: (event) => {
+          this.logger.warn(`[diagnostic] recovery-incomplete ${JSON.stringify(event)}`);
+        },
       });
 
       this.runtime = runtime;
